@@ -1,36 +1,67 @@
 #!/bin/sh
-# Boot-time persistence payload for the Archer AX10.
+# Self-contained boot-time persistence payload for the Archer AX10.
 #
-# It is placed into /etc/hotplug.d/iface/ by the icons-partition boot vector via
-# a busybox tar symlink escape (see build-icons.py / docs/persistence.md), and is
-# sourced as root by the hotplug handler on every iface event. A /tmp lock makes
-# the body run once per boot.
+# Placed into /etc/hotplug.d/iface/ by the icons-partition boot vector via a
+# busybox tar symlink escape (see build-icons.py / docs/persistence.md), and
+# sourced as root by the hotplug handler on every iface event. Everything it
+# needs ships alongside it in the same icons partition and is extracted to /tmp:
+#   /tmp/ax10db  our own dropbear (SSH server)
+#   /tmp/ax10    the UniFi inform/apply agent (C)
+#   /tmp/ax10.key  stored adopt key (0600)       /tmp/ax10.cfg  wifi/vlan config (0600)
+# No network fetch, no external dependencies.
 #
-# @@KEYS@@ is replaced at build time by build-icons.py with the contents of the
-# authorized_keys file you pass in. Public keys only — nothing secret here.
+# build-icons.py fills in the authorized SSH public keys (not secret) in the
+# heredoc below, and the UniFi controller inform URL in the agent launch.
+#
+# One lock, committed only once the mgmt network is up (so the config apply and
+# the IP-bound SSH both have what they need); it then runs exactly once per boot.
 
-LOCK=/tmp/.zzpatch.done
-[ -e "$LOCK" ] && return 0
-: > "$LOCK"
+SETUP_LOCK=/tmp/.zzpatch.done
+if [ ! -e "$SETUP_LOCK" ]; then
+	export PATH=/sbin:/usr/sbin:/usr/bin:/bin
 
-# 1. Install authorized SSH public keys (self-contained; no nvram read).
-mkdir -p /etc/dropbear
-cat > /etc/dropbear/authorized_keys <<'KEYS'
+	# Absolute recovery net, started first and unconditionally (independent of
+	# the network / IP detection below): a root telnet shell on the mgmt subnet.
+	# Remove once our key-SSH is confirmed across reboots.
+	pidof telnetd >/dev/null 2>&1 || telnetd -l /bin/sh 2>/dev/null
+
+	# Wait for the mgmt bridge to have an IP; until then, bail WITHOUT locking
+	# so a later iface event retries (the first event may precede the network).
+	# Fall back past br-lan to the default-route source, then any 10.x address.
+	LANIP=$(ip -4 addr show br-lan 2>/dev/null | grep -oE 'inet [0-9.]+' | awk '{print $2}' | head -1)
+	[ -z "$LANIP" ] && LANIP=$(ip -4 route get 1 2>/dev/null | grep -oE 'src [0-9.]+' | awk '{print $2}' | head -1)
+	[ -z "$LANIP" ] && LANIP=$(ip -4 addr show 2>/dev/null | grep -oE 'inet 10\.[0-9.]+' | awk '{print $2}' | head -1)
+	if [ -n "$LANIP" ]; then
+		: > "$SETUP_LOCK"
+
+		# --- our own dropbear (SSH) ------------------------------------------
+		# Key auth needs authorized_keys in the user's home, but /root is a
+		# read-only squashfs. So add a uid-0 login account with a writable home
+		# in tmpfs, a shell that is listed in /etc/shells, and the authorized
+		# keys there. Then launch dropbear bound to the explicit mgmt IP --
+		# 0.0.0.0 resolves to loopback on this unit (getaddrinfo quirk) -- with
+		# -R to lazily generate an ed25519 host key on first connect.
+		grep -qx /bin/ash /etc/shells 2>/dev/null || echo /bin/ash >> /etc/shells
+		grep -q '^bh:' /etc/passwd 2>/dev/null || echo 'bh:x:0:0:bh:/tmp/bh:/bin/ash' >> /etc/passwd
+		mkdir -p /tmp/bh/.ssh /etc/dropbear
+		cat > /tmp/bh/.ssh/authorized_keys <<'KEYS'
 @@KEYS@@
 KEYS
-chmod 600 /etc/dropbear/authorized_keys
+		chown -R 0:0 /tmp/bh
+		chmod 700 /tmp/bh /tmp/bh/.ssh
+		chmod 600 /tmp/bh/.ssh/authorized_keys
+		chmod 0755 /tmp/ax10db 2>/dev/null
+		( /tmp/ax10db -R -p "${LANIP}:20002" >/tmp/ax10db.log 2>&1 & )
 
-# 2. Make dropbear accept the key and allow a real session:
-#    SysAccountLogin=on -> dropbear omits -C, so it uses the Linux account and
-#       reads authorized_keys (with -C it uses TP-Link's account system and
-#       ignores the file, so key auth fails).
-#    Port '20001 -L'    -> -L is TP-Link's "enable SSH session login"; without it
-#       dropbear authenticates but refuses exec AND pty.
-uci -q set dropbear.@dropbear[0].SysAccountLogin='on'
-uci -q set dropbear.@dropbear[0].Port='20001 -L'
-uci -q commit dropbear
-/etc/init.d/dropbear restart
-
-# 3. Telnet safety net (root shell on the mgmt subnet). Comment out once key-SSH
-#    is confirmed from your admin host.
-telnetd -l /bin/sh 2>/dev/null
+		# --- UniFi agent ------------------------------------------------------
+		# The stored adopt key makes it present as already-adopted (AES-GCM) so
+		# the controller never re-adopts. -cfg applies the stored wifi/vlan
+		# config immediately (WiFi up before the controller answers, offline
+		# capable); it then informs and live-syncs any controller changes.
+		chmod 0755 /tmp/ax10 2>/dev/null
+		chmod 600 /tmp/ax10.key /tmp/ax10.cfg 2>/dev/null
+		/tmp/ax10 -daemon -key-file /tmp/ax10.key -cfg /tmp/ax10.cfg \
+			-url '@@INFORM_URL@@' -broadcast -mac-iface br-lan \
+			-apply -dump /tmp/ax10.pushed.cfg -every 8 >/tmp/ax10.log 2>&1
+	fi
+fi

@@ -14,3 +14,6 @@ authorized_keys
 id_*
 ssh-device.sh
 pass.txt
+
+# dropbear build output
+dropbear/dropbear

@@ -46,27 +46,39 @@ on every iface event, so the payload runs within seconds of boot. See
 
 ## The payload
 
+Fully **self-contained** — the archive carries our own SSH server, the UniFi
+agent, and its config, so no boot-time fetch and no external dependencies. The
+members `ax10db` (our dropbear, `dropbear/`), `ax10` (the C agent, `unifi-ax10`),
+`ax10.key` (adopt key) and `ax10.cfg` (wifi/vlan config) extract to `/tmp`.
+
 `payload/00-zzpatch.tmpl` (installed as `/etc/hotplug.d/iface/00-zzpatch`), once
-per boot via a `/tmp` lock:
+per boot via a `/tmp` lock committed only after the mgmt network is up:
 
-1. writes `/etc/dropbear/authorized_keys` from embedded **public** keys
-   (self-contained — no nvram read, no network);
-2. sets dropbear `SysAccountLogin='on'` and `Port='20001 -L'`, then restarts
-   dropbear;
-3. starts a `telnetd -l /bin/sh` safety net (optional).
+1. starts `telnetd -l /bin/sh` first and unconditionally — the recovery net;
+2. finds the mgmt IP (`br-lan`, else default-route src, else any `10.x`);
+3. **our own dropbear**: adds a uid-0 login user `bh` with a writable tmpfs home
+   (for `authorized_keys`, since `/root` is read-only squashfs), the embedded
+   **public** keys there, then launches `ax10db -R -p <ip>:20002`;
+4. **the agent**: launches `ax10 -daemon -key-file … -cfg …` — the stored adopt
+   key keeps it adopted (no re-adopt), and `-cfg` applies the stored wifi/vlan
+   config immediately so the SSIDs come up before the controller answers.
 
-### dropbear key-SSH gotchas (both required)
+### our-own-dropbear gotchas
 
-- **`SysAccountLogin=on`** → init omits `-C`, so dropbear uses the Linux account
-  and reads `authorized_keys`. With `-C` it uses TP-Link's custom account system
-  and **ignores** the file, so key auth fails.
-- **`-L`** (TP-Link "enable SSH session login", passed via the `Port '20001 -L'`
-  hack) → otherwise dropbear authenticates but refuses **exec and pty**
-  (`exec/PTY request failed on channel 0`).
+- read [`../dropbear/README.md`](../dropbear/README.md): it's an ed25519-only
+  build (authorized keys + recovery key must be ed25519, not RSA).
+- bind the **explicit mgmt IP** — `0.0.0.0` resolves to loopback on this unit
+  (a getaddrinfo quirk), so dropbear would be unreachable otherwise.
+- the login shell must be listed in **`/etc/shells`** or dropbear rejects the
+  user ("has invalid shell"); the payload adds `/bin/ash`.
+- `-R` lazily generates an ed25519 host key on first connect (fast, no secret
+  shipped); the host key changes each boot, so recover with
+  `StrictHostKeyChecking=no`.
 
 ## Install / remove
 
-- Build: `./build-icons.py authorized_keys` → `icons.tgz`.
+- Build: `./build-icons.py authorized_keys --agent ax10 --dropbear ax10db
+  --authkey authkey.hex --config pushed.cfg --inform-url URL` → `icons.tgz`.
 - Install (on device): `sh install.sh /tmp/icons.tgz`
   (`nvrammanager -w icons.tgz -p icons`, read-back md5 verify).
 - Remove: `sh uninstall.sh` (`nvrammanager -e -p icons`) → the vector extracts
@@ -83,10 +95,11 @@ restore-triggered reboot, `telnetd` starts at that minute, restoring a root
 shell. Tooling (TP-Link config crypto + restore client) is kept separate from
 this repo.
 
-## Open item — agent persistence
+## Agent persistence — resolved
 
-The `unifi-ax10` agent binary (~2.5 MB) currently deploys **transiently** to
-tmpfs (`deploy-agent.sh`). The `icons` partition (128 KB) is far too small to
-hold it. Options to make it persistent: store the binary in a larger free flash
-partition and have `00-zzpatch` stage it to tmpfs and launch it at boot, or
-compress/strip further. Unresolved.
+The original Go agent (~6 MB) could not fit `icons`. It was reimplemented in C
+(`unifi-ax10/csrc`, ~34 KB) linking the device's own OpenSSL/zlib/glibc, and the
+SSH server was rebuilt as a trimmed ed25519-only dropbear (~108 KB, `dropbear/`).
+Both, plus the adopt key and wifi/vlan config, now fit the 128 KB partition with
+room to spare (~78 KB archive), so persistence is fully self-contained with no
+boot-time fetch. `deploy-agent.sh` remains for transient (non-persistent) testing.
