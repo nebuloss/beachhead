@@ -1,0 +1,16 @@
+# build output
+*.tgz
+*.tar
+icons.verify
+
+# agent binaries staged for deploy
+*.arm
+unifi-ax10
+
+# secrets / local inputs — never commit
+authorized_keys
+*.pem
+*.key
+id_*
+ssh-device.sh
+pass.txt

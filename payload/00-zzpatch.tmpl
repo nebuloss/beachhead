@@ -1,0 +1,36 @@
+#!/bin/sh
+# Boot-time persistence payload for the Archer AX10.
+#
+# It is placed into /etc/hotplug.d/iface/ by the icons-partition boot vector via
+# a busybox tar symlink escape (see build-icons.py / docs/persistence.md), and is
+# sourced as root by the hotplug handler on every iface event. A /tmp lock makes
+# the body run once per boot.
+#
+# @@KEYS@@ is replaced at build time by build-icons.py with the contents of the
+# authorized_keys file you pass in. Public keys only — nothing secret here.
+
+LOCK=/tmp/.zzpatch.done
+[ -e "$LOCK" ] && return 0
+: > "$LOCK"
+
+# 1. Install authorized SSH public keys (self-contained; no nvram read).
+mkdir -p /etc/dropbear
+cat > /etc/dropbear/authorized_keys <<'KEYS'
+@@KEYS@@
+KEYS
+chmod 600 /etc/dropbear/authorized_keys
+
+# 2. Make dropbear accept the key and allow a real session:
+#    SysAccountLogin=on -> dropbear omits -C, so it uses the Linux account and
+#       reads authorized_keys (with -C it uses TP-Link's account system and
+#       ignores the file, so key auth fails).
+#    Port '20001 -L'    -> -L is TP-Link's "enable SSH session login"; without it
+#       dropbear authenticates but refuses exec AND pty.
+uci -q set dropbear.@dropbear[0].SysAccountLogin='on'
+uci -q set dropbear.@dropbear[0].Port='20001 -L'
+uci -q commit dropbear
+/etc/init.d/dropbear restart
+
+# 3. Telnet safety net (root shell on the mgmt subnet). Comment out once key-SSH
+#    is confirmed from your admin host.
+telnetd -l /bin/sh 2>/dev/null
