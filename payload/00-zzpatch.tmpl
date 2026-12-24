@@ -56,12 +56,22 @@ KEYS
 		# --- UniFi agent ------------------------------------------------------
 		# The stored adopt key makes it present as already-adopted (AES-GCM) so
 		# the controller never re-adopts. -cfg applies the stored wifi/vlan
-		# config immediately (WiFi up before the controller answers, offline
-		# capable); it then informs and live-syncs any controller changes.
+		# config, then it informs and live-syncs any controller changes.
+		#
+		# -apply takes Wi-Fi over from the stock stack (our hostapd + per-VLAN
+		# bridges). It MUST run AFTER the stock wifi (vendor hostapd) has come up,
+		# or the stock wifi init races in and clobbers the takeover at boot --
+		# leaving every VAP on br-lan (admin) instead of its VLAN bridge. So wait
+		# for the vendor hostapd, let it settle, then launch. Backgrounded and
+		# HUP-proof so the hotplug handler is never blocked.
 		chmod 0755 /tmp/ax10 2>/dev/null
 		chmod 600 /tmp/ax10.key /tmp/ax10.cfg 2>/dev/null
-		/tmp/ax10 -daemon -key-file /tmp/ax10.key -cfg /tmp/ax10.cfg \
-			-url '@@INFORM_URL@@' -broadcast -mac-iface br-lan \
-			-apply -dump /tmp/ax10.pushed.cfg -every 8 >/tmp/ax10.log 2>&1
+		( trap "" HUP
+			t=0; while [ $t -lt 90 ]; do ps w | grep -q "[h]ostapd -B /tmp/wl0.1_hapd.conf" && break; sleep 1; t=$((t+1)); done
+			sleep 10
+			pidof ax10 >/dev/null 2>&1 || /tmp/ax10 -daemon -key-file /tmp/ax10.key -cfg /tmp/ax10.cfg \
+				-url '@@INFORM_URL@@' -broadcast -mac-iface br-lan \
+				-apply -dump /tmp/ax10.pushed.cfg -every 8 >/tmp/ax10.log 2>&1
+		) &
 	fi
 fi
