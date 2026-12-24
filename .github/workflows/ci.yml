@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      agent_version:
+        description: "unifi-ax10 release tag to bundle (default: the pinned one)"
+        required: false
+
+env:
+  # Pinned unifi-ax10 agent release whose device binary we bundle. Bump to update.
+  UNIFI_AX10_VERSION: v0.1.0
+  UNIFI_AX10_REPO: nebuloss/unifi-ax10
+  TOOLCHAIN: armv5-eabi--glibc--stable-2018.02-1
+
+jobs:
+  payload:
+    name: build dropbear + assemble icons payload
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y wget curl bzip2 libmpfr6 libmpc3 libgmp10 openssh-client
+
+      - name: Fetch Bootlin toolchain (device-matched, GCC 6.4 / glibc 2.26)
+        run: |
+          set -eux
+          mkdir -p "$HOME/x-tools" && cd "$HOME/x-tools"
+          wget -q "https://toolchains.bootlin.com/downloads/releases/toolchains/armv5-eabi/tarballs/${TOOLCHAIN}.tar.bz2"
+          tar xf "${TOOLCHAIN}.tar.bz2"
+          "$HOME/x-tools/${TOOLCHAIN}/bin/arm-buildroot-linux-gnueabi-gcc" --version | head -1
+
+      - name: Build dropbear (ed25519-only, ~108 KB)
+        run: |
+          set -eux
+          sh dropbear/build.sh "$HOME/x-tools/${TOOLCHAIN}"
+          test -s dropbear/dropbear
+          file dropbear/dropbear
+          # assert the trim held: zero bignum (libtommath) symbols
+          nm_tool="$HOME/x-tools/${TOOLCHAIN}/bin/arm-buildroot-linux-gnueabi-nm"
+          test "$("$nm_tool" dropbear/dropbear 2>/dev/null | grep -c ' mp_')" = "0"
+
+      - name: Fetch pinned unifi-ax10 agent binary from its release
+        env:
+          AGENT_VERSION: ${{ github.event.inputs.agent_version }}
+        run: |
+          set -eux
+          V="${AGENT_VERSION:-$UNIFI_AX10_VERSION}"
+          url="https://github.com/${UNIFI_AX10_REPO}/releases/download/${V}/ax10-${V}-armv7-device"
+          curl -fsSL -o ax10 "$url"
+          chmod +x ax10
+          file ax10
+
+      - name: Assemble payload (placeholder inputs - build + 128 KB fit smoke test)
+        run: |
+          set -eux
+          # Real deployments build locally with the operator's own SSH keys, adopt
+          # key and wifi config (see README). CI validates the pipeline and the
+          # partition fit with throwaway inputs; the resulting icons.tgz is NOT
+          # deployable.
+          ssh-keygen -t ed25519 -N '' -C 'ci-placeholder' -f /tmp/ci_key
+          echo "00112233445566778899aabbccddeeff" > /tmp/authkey.hex
+          printf 'wl0_ssid=ci-test\nwl0_security=open\n' > /tmp/pushed.cfg
+          python3 build-icons.py /tmp/ci_key.pub \
+            --agent ax10 --dropbear dropbear/dropbear \
+            --authkey /tmp/authkey.hex --config /tmp/pushed.cfg \
+            --inform-url http://192.0.2.1:8080/inform \
+            -o icons.tgz
+
+      - name: Verify payload structure + fit
+        run: |
+          python3 - <<'PY'
+          import tarfile, os
+          tf = tarfile.open("icons.tgz", "r:gz")
+          members = {m.name: m for m in tf.getmembers()}
+          print("members:", list(members))
+          need = ["S", "S/00-zzpatch", "ax10", "ax10db", "ax10.key", "ax10.cfg"]
+          missing = [n for n in need if n not in members]
+          assert not missing, "missing members: %s" % missing
+          assert members["S"].issym(), "S must be a symlink (boot vector escape)"
+          size = os.path.getsize("icons.tgz")
+          PART = 128 * 1024
+          print("icons.tgz %d bytes / %d partition" % (size, PART))
+          assert size < PART, "payload exceeds the 128 KB icons partition"
+          print("OK: assembles, correct structure, fits with %d bytes to spare" % (PART - size))
+          PY
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: beachhead-payload
+          path: |
+            dropbear/dropbear
+            icons.tgz
